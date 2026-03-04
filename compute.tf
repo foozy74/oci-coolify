@@ -30,13 +30,16 @@ resource "oci_core_instance" "coolify_vm" {
   }
 
   source_details {
-    source_type = "image"
-    source_id   = data.oci_core_images.ubuntu.images[0].id
+    source_type             = "image"
+    source_id               = data.oci_core_images.ubuntu.images[0].id
+    boot_volume_size_in_gbs = 50  # Boot Disk auf 50GB
   }
 
   metadata = {
     ssh_authorized_keys = file(var.ssh_public_key_path)
-    user_data           = base64encode(file("${path.module}/scripts/install_coolify.sh"))
+    user_data = base64encode(templatefile("${path.module}/scripts/install_coolify.sh", {
+      docker_lv_size_gb = var.docker_lv_size_gb
+    }))
   }
 
   preserve_boot_volume = false

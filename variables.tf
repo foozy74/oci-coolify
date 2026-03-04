@@ -19,14 +19,13 @@ variable "private_key_path" {
 }
 
 variable "region" {
-  type        = string
-  default     = "eu-frankfurt-1"
-  description = "OCI Region"
+  type    = string
+  default = "eu-frankfurt-1"
 }
 
 variable "compartment_ocid" {
   type        = string
-  description = "OCI Compartment OCID (Root compartment if not specified)"
+  description = "OCI Compartment OCID"
 }
 
 variable "ssh_public_key_path" {
@@ -40,9 +39,8 @@ variable "instance_display_name" {
 }
 
 variable "instance_shape" {
-  type        = string
-  default     = "VM.Standard.A1.Flex"
-  description = "Shape for the instance (ARM A1.Flex for Free Tier)"
+  type    = string
+  default = "VM.Standard.A1.Flex"
 }
 
 variable "instance_ocpus" {
@@ -53,4 +51,18 @@ variable "instance_ocpus" {
 variable "instance_memory_gb" {
   type    = number
   default = 24
+}
+
+# NEU: Block Volume Größe
+variable "docker_volume_size_gb" {
+  type        = number
+  default     = 100
+  description = "Größe der zusätzlichen Disk für Docker in GB"
+}
+
+# NEU: LVM Logical Volume Größe (etwas kleiner als disk für Reserve)
+variable "docker_lv_size_gb" {
+  type        = number
+  default     = 90
+  description = "Größe des LVM Logical Volume in GB"
 }
