@@ -6,6 +6,10 @@ exec > >(tee /var/log/coolify-install.log) 2>&1
 echo "=== Coolify Installation startet: $(date) ==="
 
 # ─── System Update ───────────────────────────────────────
+echo "Warte auf apt lock..."
+while fuser /var/lib/apt/lists/lock >/dev/null 2>&1 ; do sleep 1; done
+while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 ; do sleep 1; done
+
 apt-get update -y
 apt-get upgrade -y
 apt-get install -y \
@@ -47,16 +51,24 @@ fi
 echo "Disk gefunden: $DISK"
 
 # Physical Volume
-pvcreate $DISK
+if ! pvs $DISK >/dev/null 2>&1; then
+  pvcreate -y $DISK
+fi
 
 # Volume Group
-vgcreate docker-vg $DISK
+if ! vgs docker-vg >/dev/null 2>&1; then
+  vgcreate docker-vg $DISK
+fi
 
 # Logical Volume (Größe aus Terraform Variable)
-lvcreate -L ${docker_lv_size_gb}G -n docker-lv docker-vg
+if ! lvs docker-vg/docker-lv >/dev/null 2>&1; then
+  lvcreate -y -L ${docker_lv_size_gb}G -n docker-lv docker-vg
+fi
 
-# Formatieren
-mkfs.ext4 /dev/docker-vg/docker-lv
+# Formatieren (nur wenn kein Filesystem vorhanden ist)
+if ! blkid /dev/docker-vg/docker-lv >/dev/null 2>&1; then
+  mkfs.ext4 /dev/docker-vg/docker-lv
+fi
 
 # Mount Punkt
 mkdir -p /mnt/docker
@@ -86,6 +98,9 @@ apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
 # ─── Docker auf LVM Disk konfigurieren ───────────────────
 echo "=== Docker Data Root auf LVM setzen ==="
 
+# Docker stoppen, falls es bereits läuft (passiert oft automatisch nach Installation)
+systemctl stop docker || true
+
 mkdir -p /etc/docker
 cat > /etc/docker/daemon.json <<EOF
 {
@@ -98,11 +113,12 @@ cat > /etc/docker/daemon.json <<EOF
 }
 EOF
 
+systemctl daemon-reload
 systemctl enable docker
 systemctl start docker
 
-# Prüfen ob Docker Root korrekt gesetzt ist
-DOCKER_ROOT=$(docker info | grep "Docker Root Dir" | awk '{print $4}')
+# Prüfen ob Docker Root korrekt gesetzt ist (robustere Abfrage via --format)
+DOCKER_ROOT=$(docker info --format '{{.DockerRootDir}}')
 echo "Docker Root Dir: $DOCKER_ROOT"
 
 if [ "$DOCKER_ROOT" != "/mnt/docker" ]; then

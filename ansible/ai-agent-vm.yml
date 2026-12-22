@@ -1,0 +1,348 @@
+---
+- name: Private AI Agent VM – Hardening, Auto-Patching & Multi-User Isolation
+  hosts: "{{ target_hosts | default('ai_vm') }}"
+  become: true
+  vars:
+    # Optional: set to e.g. "oci-ai" to rename the host (cloud-init safe)
+    target_hostname: ""
+    swap_size_mb: 2048
+    vm_swappiness: 10
+    # SSH hardening: keep AllowTcpForwarding=yes for Antigravity Remote-SSH
+    ssh_allow_tcp_forwarding: "yes"
+    ssh_permit_root_login: "{{ 'no' if ansible_facts['os_family'] == 'Debian' else 'prohibit-password' }}"
+    # Auto-patching schedule
+    ubuntu_auto_reboot_time: "03:30"
+    rocky_security_update_calendar: "Wed *-*-* 02:00:00 Europe/Vienna"
+    # Multi-user AI workspaces:
+    # - name: alice
+    #   ssh_pubkey: "ssh-ed25519 AAAA... alice@example.com"
+    #   docker_access: false  # WARNING: docker group = root equivalent; keep false for untrusted users
+    ai_users: []
+
+  handlers:
+    - name: Validate and reload ssh
+      ansible.builtin.shell: |
+        sshd -t && (systemctl reload ssh || systemctl reload sshd)
+      changed_when: true
+
+    - name: Reload systemd daemon
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Restart fail2ban
+      ansible.builtin.systemd:
+        name: fail2ban
+        state: restarted
+
+    - name: Restart crowdsec
+      ansible.builtin.systemd:
+        name: crowdsec
+        state: restarted
+
+  tasks:
+    # ------------------------------------------------------------------
+    # 1. Optional Hostname (cloud-init persistent) & Swap Tuning
+    # ------------------------------------------------------------------
+    - name: Persist hostname against cloud-init resets
+      ansible.builtin.copy:
+        dest: /etc/cloud/cloud.cfg.d/99-preserve-hostname.cfg
+        owner: root
+        group: root
+        mode: "0644"
+        content: "preserve_hostname: true\n"
+      when: target_hostname | length > 0
+
+    - name: Set system hostname
+      ansible.builtin.hostname:
+        name: "{{ target_hostname }}"
+      when: target_hostname | length > 0
+
+    - name: Ensure /etc/hosts resolves new hostname locally
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '^127\.0\.1\.1\s+'
+        line: "127.0.1.1 {{ target_hostname }}"
+        state: present
+      when: target_hostname | length > 0
+
+    - name: Ensure swapfile exists ({{ swap_size_mb }} MB)
+      ansible.builtin.shell: |
+        fallocate -l {{ swap_size_mb }}M /swapfile && \
+        chmod 600 /swapfile && \
+        mkswap /swapfile && \
+        swapon /swapfile
+      args:
+        creates: /swapfile
+
+    - name: Persist swapfile in /etc/fstab
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        line: "/swapfile none swap sw 0 0"
+        state: present
+
+    - name: Tune vm.swappiness
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-swap.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: "vm.swappiness = {{ vm_swappiness }}\n"
+      register: swap_sysctl
+
+    # ------------------------------------------------------------------
+    # 2. SSH Key-Only Hardening (Antigravity Remote-SSH compatible)
+    # ------------------------------------------------------------------
+    - name: Verify at least one authorized_keys file exists before locking down SSH
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "/home/{{ ansible_user | default('ubuntu') }}/.ssh/authorized_keys"
+        - "/root/.ssh/authorized_keys"
+      register: auth_keys_check
+
+    - name: Abort safely if no authorized_keys file is present
+      ansible.builtin.fail:
+        msg: "Refusing to disable SSH password auth: no non-empty authorized_keys found."
+      when: >-
+        (auth_keys_check.results
+         | selectattr('stat.exists', 'equalto', true)
+         | selectattr('stat.size', 'ge', 32)
+         | list | length) == 0
+
+    - name: Install SSH hardening drop-in (key-only, Remote-SSH forwarding preserved)
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/01-hardening.conf
+        owner: root
+        group: root
+        mode: "0600"
+        validate: "sshd -t -f %s"
+        content: |
+          # Managed by Ansible (oci-coolify/ansible/ai-agent-vm.yml)
+          PermitRootLogin {{ ssh_permit_root_login }}
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PubkeyAuthentication yes
+          X11Forwarding no
+          MaxAuthTries 4
+          LoginGraceTime 30
+          ClientAliveInterval 300
+          ClientAliveCountMax 2
+          AllowTcpForwarding {{ ssh_allow_tcp_forwarding }}
+      notify: Validate and reload ssh
+
+    # ------------------------------------------------------------------
+    # 3. Reduce Attack Surface & Kernel/Network Hardening
+    # ------------------------------------------------------------------
+    - name: Check unnecessary rpcbind and cockpit units
+      ansible.builtin.shell: |
+        systemctl list-unit-files rpcbind.socket rpcbind.service cockpit.socket cockpit.service --no-legend 2>/dev/null | awk '{print $1}'
+      register: unused_units
+      changed_when: false
+
+    - name: Stop, disable, and mask rpcbind and cockpit units
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+        masked: true
+      loop: "{{ unused_units.stdout_lines }}"
+      when: unused_units.stdout_lines | length > 0
+
+    - name: Apply kernel and network sysctl hardening (preserving ip_forward for Docker)
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-hardening.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by Ansible (oci-coolify/ansible/ai-agent-vm.yml)
+          net.ipv4.tcp_syncookies = 1
+          net.ipv4.conf.all.rp_filter = 1
+          net.ipv4.conf.default.rp_filter = 1
+          net.ipv4.conf.all.accept_redirects = 0
+          net.ipv4.conf.default.accept_redirects = 0
+          net.ipv4.conf.all.send_redirects = 0
+          net.ipv4.conf.default.send_redirects = 0
+          net.ipv6.conf.all.accept_redirects = 0
+          net.ipv6.conf.default.accept_redirects = 0
+          kernel.kptr_restrict = 2
+          kernel.dmesg_restrict = 1
+      register: hardening_sysctl
+
+    - name: Reload sysctl when changed
+      ansible.builtin.command:
+        cmd: sysctl --system
+      when: swap_sysctl.changed or hardening_sysctl.changed
+      changed_when: true
+
+    # ------------------------------------------------------------------
+    # 4a. Automatic Security Patching & Fail2ban (Ubuntu / Debian)
+    # ------------------------------------------------------------------
+    - name: Ensure unattended-upgrades, fail2ban, and base AI tooling are installed (Debian/Ubuntu)
+      ansible.builtin.apt:
+        name:
+          - unattended-upgrades
+          - fail2ban
+          - git
+          - curl
+          - jq
+          - python3-venv
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_facts['os_family'] == 'Debian'
+
+    - name: Configure automatic security upgrades and idle reboot (Debian/Ubuntu)
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/51-auto-patch
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+          Unattended-Upgrade::Remove-Unused-Dependencies "true";
+          Unattended-Upgrade::Automatic-Reboot "true";
+          Unattended-Upgrade::Automatic-Reboot-WithUsers "false";
+          Unattended-Upgrade::Automatic-Reboot-Time "{{ ubuntu_auto_reboot_time }}";
+      when: ansible_facts['os_family'] == 'Debian'
+
+    - name: Enable periodic apt auto-upgrades (Debian/Ubuntu)
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Download-Upgradeable-Packages "1";
+          APT::Periodic::Unattended-Upgrade "1";
+          APT::Periodic::AutocleanInterval "7";
+      when: ansible_facts['os_family'] == 'Debian'
+
+    - name: Ensure fail2ban sshd jail is active (Debian/Ubuntu)
+      ansible.builtin.copy:
+        dest: /etc/fail2ban/jail.d/sshd.local
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [sshd]
+          enabled = true
+          backend = systemd
+          maxretry = 5
+          findtime = 10m
+          bantime = 1h
+      when: ansible_facts['os_family'] == 'Debian'
+      notify: Restart fail2ban
+
+    - name: Enable fail2ban service (Debian/Ubuntu)
+      ansible.builtin.systemd:
+        name: fail2ban
+        enabled: true
+        state: started
+      when: ansible_facts['os_family'] == 'Debian'
+
+    # ------------------------------------------------------------------
+    # 4b. Automatic Security Patching & CrowdSec (Rocky Linux 9/10)
+    # ------------------------------------------------------------------
+    - name: Ensure dnf-automatic and base AI tooling are installed (RedHat/Rocky)
+      ansible.builtin.dnf:
+        name:
+          - dnf-automatic
+          - git
+          - curl
+          - jq
+          - python3
+        state: present
+      when: ansible_facts['os_family'] == 'RedHat'
+
+    - name: Configure dnf-automatic for security-only updates (RedHat/Rocky)
+      ansible.builtin.copy:
+        dest: /etc/dnf/automatic.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [commands]
+          upgrade_type = security
+          random_sleep = 0
+          download_updates = yes
+          apply_updates = yes
+
+          [emitters]
+          emit_via = stdio
+      when: ansible_facts['os_family'] == 'RedHat'
+
+    - name: Schedule dnf-automatic.timer weekly (RedHat/Rocky)
+      ansible.builtin.file:
+        path: /etc/systemd/system/dnf-automatic.timer.d
+        state: directory
+        mode: "0755"
+      when: ansible_facts['os_family'] == 'RedHat'
+
+    - name: Install dnf-automatic timer override (RedHat/Rocky)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/dnf-automatic.timer.d/override.conf
+        mode: "0644"
+        content: |
+          [Timer]
+          OnCalendar=
+          OnCalendar={{ rocky_security_update_calendar }}
+          RandomizedDelaySec=0
+          Persistent=true
+      when: ansible_facts['os_family'] == 'RedHat'
+      notify: Reload systemd daemon
+
+    - name: Enable dnf-automatic.timer (RedHat/Rocky)
+      ansible.builtin.systemd:
+        name: dnf-automatic.timer
+        daemon_reload: true
+        enabled: true
+        state: started
+      when: ansible_facts['os_family'] == 'RedHat'
+
+    # ------------------------------------------------------------------
+    # 5. Isolated Multi-User AI Workspaces (chmod 0700, no sudo/docker by default)
+    # ------------------------------------------------------------------
+    - name: Create isolated AI agent users
+      ansible.builtin.user:
+        name: "{{ item.name }}"
+        shell: /bin/bash
+        create_home: true
+        groups: "{{ ['docker'] if (item.docker_access | default(false)) else [] }}"
+        append: true
+      loop: "{{ ai_users }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Enforce strict 0700 permissions on AI user home directories
+      ansible.builtin.file:
+        path: "/home/{{ item.name }}"
+        state: directory
+        owner: "{{ item.name }}"
+        group: "{{ item.name }}"
+        mode: "0700"
+      loop: "{{ ai_users }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Create ~/workspaces directory for each AI user
+      ansible.builtin.file:
+        path: "/home/{{ item.name }}/workspaces"
+        state: directory
+        owner: "{{ item.name }}"
+        group: "{{ item.name }}"
+        mode: "0750"
+      loop: "{{ ai_users }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Install SSH public key for each AI user
+      ansible.posix.authorized_key:
+        user: "{{ item.name }}"
+        key: "{{ item.ssh_pubkey }}"
+        state: present
+      loop: "{{ ai_users }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: item.ssh_pubkey is defined and (item.ssh_pubkey | length) > 20

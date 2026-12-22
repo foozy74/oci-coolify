@@ -1,0 +1,15 @@
+# Kopiere nach inventory.ini und passe Ziel-Host sowie optionale ai_users an.
+# Beispiel für bestehende OCI AI-VM (Alias aus ~/.ssh/config) oder dedizierten EU-Kunden-VPS:
+
+[ai_vm]
+oci-ai ansible_user=ubuntu
+
+# Beispiel Rocky Linux 10 Kunden-VPS (z. B. Hetzner / WIIT):
+# kunde-ai-01 ansible_host=203.0.113.10 ansible_user=root
+
+[ai_vm:vars]
+# Optional: Hostname setzen (bleibt leer = bestehenden Hostnamen behalten)
+# target_hostname=oci-ai
+
+# Optionale Multi-User-AI-Workspaces (standardmäßig strikt ohne sudo & ohne docker-Gruppe!)
+# ai_users=[{"name": "alice", "ssh_pubkey": "ssh-ed25519 AAAA... alice@firma.at", "docker_access": false}]

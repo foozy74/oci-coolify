@@ -26,7 +26,7 @@ resource "oci_core_instance" "coolify_vm" {
     subnet_id        = oci_core_subnet.coolify_subnet.id
     display_name     = "coolify-vnic"
     assign_public_ip = true
-    hostname_label   = "coolify"
+    hostname_label   = "coolify-app"
   }
 
   source_details {
@@ -37,9 +37,13 @@ resource "oci_core_instance" "coolify_vm" {
 
   metadata = {
     ssh_authorized_keys = file(var.ssh_public_key_path)
-    user_data = base64encode(templatefile("${path.module}/scripts/install_coolify.sh", {
-      docker_lv_size_gb = var.docker_lv_size_gb
-    }))
+    user_data = base64encode(
+      var.provisioning_mode == "ai-vm"
+      ? file("${path.module}/scripts/init_ai_vm.sh")
+      : templatefile("${path.module}/scripts/install_coolify.sh", {
+          docker_lv_size_gb = var.docker_lv_size_gb
+        })
+    )
   }
 
   preserve_boot_volume = false
